@@ -462,6 +462,7 @@ export class SimpleIMAPService {
       try {
         const searchCriteria: any = {};
 
+        if (options.query) searchCriteria.text = options.query; // full-text: headers + body
         if (options.from) searchCriteria.from = options.from;
         if (options.to) searchCriteria.to = options.to;
         if (options.subject) searchCriteria.subject = options.subject;
