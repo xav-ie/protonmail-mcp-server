@@ -5,6 +5,7 @@
 import { ImapFlow } from 'imapflow';
 import type { ParsedMail, Attachment } from 'mailparser';
 import { simpleParser } from 'mailparser';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { EmailMessage, EmailFolder, SearchEmailOptions } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 import { extractEmailAddress, extractName, generateId } from '../utils/helpers.js';
@@ -928,5 +929,102 @@ export class SimpleIMAPService {
     this.emailCache.clear();
     this.folderCache.clear();
     logger.info('IMAP cache cleared', 'IMAPService');
+  }
+
+  /**
+   * Save a message to the Drafts folder via IMAP APPEND (SMTP can't do drafts).
+   */
+  async saveDraft(opts: {
+    from: string;
+    to?: string;
+    cc?: string;
+    bcc?: string;
+    subject: string;
+    body: string;
+    isHtml?: boolean;
+    inReplyTo?: string; // email id being replied to (e.g. "INBOX:21")
+  }): Promise<{
+    folder: string;
+    uid?: number;
+    inReplyTo?: string;
+    references?: string;
+  }> {
+    await this.ensureConnection();
+    if (!this.client) {
+      throw new Error('IMAP client not connected');
+    }
+
+    // Threading: resolve the replied-to message's Message-ID and References so
+    // the draft attaches to the conversation. Proton Bridge often omits
+    // Message-ID from the IMAP ENVELOPE, so parse the raw source, which also
+    // yields the parent's References chain (Proton threads on the whole chain,
+    // not just the immediate parent).
+    let inReplyToHeader: string | undefined;
+    let referencesHeader: string | undefined;
+    if (opts.inReplyTo) {
+      const parsed = parseId(opts.inReplyTo);
+      const lock = await this.client.getMailboxLock(parsed.folder || 'INBOX');
+      try {
+        const msg = await this.client.fetchOne(
+          parsed.uid,
+          { envelope: true, source: true },
+          { uid: true }
+        );
+        let messageId = (msg && msg.envelope?.messageId) || undefined;
+        let parentRefs: string[] = [];
+        if (msg && msg.source) {
+          const parsedMsg = await simpleParser(msg.source);
+          if (!messageId) messageId = parsedMsg.messageId;
+          if (parsedMsg.references) {
+            parentRefs = Array.isArray(parsedMsg.references)
+              ? parsedMsg.references
+              : [parsedMsg.references];
+          }
+        }
+        if (messageId) {
+          inReplyToHeader = messageId;
+          referencesHeader = [...parentRefs, messageId].join(' ');
+        }
+      } finally {
+        lock.release();
+      }
+    }
+
+    // Build a raw RFC822 message without sending it.
+    const raw: Buffer = await new Promise((resolve, reject) => {
+      new MailComposer({
+        from: opts.from,
+        to: opts.to,
+        cc: opts.cc,
+        bcc: opts.bcc,
+        subject: opts.subject,
+        text: opts.isHtml ? undefined : opts.body,
+        html: opts.isHtml ? opts.body : undefined,
+        inReplyTo: inReplyToHeader,
+        references: referencesHeader
+      })
+        .compile()
+        .build((err: Error | null, message: Buffer) =>
+          err ? reject(err) : resolve(message)
+        );
+    });
+
+    // Prefer the server's designated Drafts mailbox; fall back to "Drafts".
+    const folders = await this.client.list();
+    const draftsFolder =
+      folders.find((f) => f.specialUse === '\\Drafts')?.path || 'Drafts';
+
+    const res = await this.client.append(draftsFolder, raw, ['\\Draft']);
+    if (!res) {
+      throw new Error(`Failed to append draft to ${draftsFolder}`);
+    }
+
+    logger.info(`Saved draft to ${draftsFolder}`, 'IMAPService');
+    return {
+      folder: draftsFolder,
+      uid: res.uid,
+      inReplyTo: inReplyToHeader,
+      references: referencesHeader
+    };
   }
 }
