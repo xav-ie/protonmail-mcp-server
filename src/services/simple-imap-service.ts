@@ -49,6 +49,41 @@ function parseId(id: string): { folder: string | null; uid: string } {
   return { folder: null, uid: id };
 }
 
+// Format ImapFlow envelope addresses ({ name, address }[]) into a display string.
+function formatAddresses(addrs?: { name?: string; address?: string }[]): string {
+  if (!addrs || addrs.length === 0) return '';
+  return addrs
+    .map((a) => (a.name ? `${a.name} <${a.address || ''}>` : a.address || ''))
+    .filter(Boolean)
+    .join(', ');
+}
+
+interface AttachmentMeta {
+  filename: string;
+  contentType: string;
+  size: number;
+  contentId?: string;
+}
+
+// Collect attachment metadata from a bodyStructure tree — no bytes downloaded.
+function attachmentsFromStructure(node?: any): AttachmentMeta[] {
+  const out: AttachmentMeta[] = [];
+  const walk = (n?: any): void => {
+    if (!n) return;
+    if ((n.disposition || '').toLowerCase() === 'attachment') {
+      out.push({
+        filename: n.dispositionParameters?.filename || n.parameters?.name || 'unnamed',
+        contentType: n.type || 'application/octet-stream',
+        size: n.size || 0,
+        contentId: n.id
+      });
+    }
+    (n.childNodes || []).forEach(walk);
+  };
+  walk(node);
+  return out;
+}
+
 export class SimpleIMAPService {
   private client: ImapFlow | null = null;
   private isConnected: boolean = false;
@@ -216,55 +251,53 @@ export class SimpleIMAPService {
 
         const messages: EmailMessage[] = [];
 
+        // List view: pull envelope + flags + bodyStructure (all cheap metadata)
+        // and only a bounded prefix of the raw message for the body preview —
+        // never the full message, which would download every attachment. The
+        // full body is fetched on demand by getEmailById.
         for await (const message of this.client.fetch(`${start}:${end}`, {
           envelope: true,
           bodyStructure: true,
           flags: true,
           uid: true,
-          source: true
+          source: { maxLength: 8192 }
         })) {
           try {
-            if (!message.source) continue;
-            const parsed = await simpleParser(message.source);
+            const env = message.envelope;
 
-            const fullBody = parsed.text || parsed.html || '';
+            // Preview from the bounded source slice. Best-effort: the envelope
+            // already supplies the header fields, so a parse miss on truncated
+            // input just yields an empty preview, never a dropped message.
+            let preview = '';
+            if (message.source) {
+              try {
+                const parsed = await simpleParser(message.source);
+                preview = parsed.text || parsed.html || '';
+              } catch {
+                // truncated MIME — leave preview empty
+              }
+            }
 
-            // Store full body in cache for later retrieval
-            const cachedEmail: EmailMessage = {
+            const attachments = attachmentsFromStructure(message.bodyStructure);
+
+            messages.push({
               id: makeId(folder, message.uid),
-              from: parsed.from?.text || '',
-              to: parsed.to?.text ? [parsed.to.text] : [],
-              cc: parsed.cc?.text ? [parsed.cc.text] : [],
-              subject: parsed.subject || '(No Subject)',
-              body: fullBody, // Full body stored in cache
-              bodyPreview: truncateBody(fullBody),
-              isHtml: !!parsed.html,
-              date: parsed.date || new Date(),
+              from: formatAddresses(env?.from),
+              to: env?.to ? [formatAddresses(env.to)] : [],
+              cc: env?.cc ? [formatAddresses(env.cc)] : [],
+              subject: env?.subject || '(No Subject)',
+              body: truncateBody(preview),
+              bodyPreview: truncateBody(preview),
+              isHtml: false,
+              date: env?.date || new Date(),
               folder,
               isRead: message.flags?.has('\\Seen') || false,
               isStarred: message.flags?.has('\\Flagged') || false,
-              hasAttachment: (parsed.attachments?.length || 0) > 0,
-              // Metadata only: caching full attachment `content` buffers for
-              // every listed message grows emailCache without bound.
-              attachments: parsed.attachments?.map((att: Attachment) => ({
-                filename: att.filename || 'unnamed',
-                contentType: att.contentType,
-                size: att.size,
-                contentId: att.cid
-              }))
-            };
-
-            this.emailCache.set(cachedEmail.id, cachedEmail);
-
-            // List view: truncated body, same metadata-only attachments.
-            const listEmail: EmailMessage = {
-              ...cachedEmail,
-              body: truncateBody(fullBody)
-            };
-
-            messages.push(listEmail);
-          } catch (parseError) {
-            logger.warn('Failed to parse email', 'IMAPService', parseError);
+              hasAttachment: attachments.length > 0,
+              attachments
+            });
+          } catch (buildError) {
+            logger.warn('Failed to build list email', 'IMAPService', buildError);
           }
         }
 
@@ -457,39 +490,42 @@ export class SimpleIMAPService {
         // Fetch matched uids directly within the lock we already hold. Do NOT
         // call getEmailById here: it re-acquires getMailboxLock on every folder,
         // and re-locking this same mailbox deadlocks (the lock is never released,
-        // jamming all later IMAP ops).
+        // jamming all later IMAP ops). Light fetch (envelope + bounded source
+        // prefix) like getEmails — never the full message with attachments.
         for (const uid of limitedUids) {
           for await (const message of this.client.fetch(uid.toString(), {
             envelope: true,
             bodyStructure: true,
             flags: true,
             uid: true,
-            source: true
+            source: { maxLength: 8192 }
           }, { uid: true })) {
-            if (!message.source) continue;
-            const parsed = await simpleParser(message.source);
-            const fullBody = parsed.text || parsed.html || '';
+            const env = message.envelope;
+            let preview = '';
+            if (message.source) {
+              try {
+                const parsed = await simpleParser(message.source);
+                preview = parsed.text || parsed.html || '';
+              } catch {
+                // truncated MIME — leave preview empty
+              }
+            }
+            const attachments = attachmentsFromStructure(message.bodyStructure);
             results.push({
               id: makeId(folder, message.uid),
-              from: parsed.from?.text || '',
-              to: parsed.to?.text ? [parsed.to.text] : [],
-              cc: parsed.cc?.text ? [parsed.cc.text] : [],
-              subject: parsed.subject || '(No Subject)',
-              body: truncateBody(fullBody),
-              bodyPreview: truncateBody(fullBody),
-              isHtml: !!parsed.html,
-              date: parsed.date || new Date(),
+              from: formatAddresses(env?.from),
+              to: env?.to ? [formatAddresses(env.to)] : [],
+              cc: env?.cc ? [formatAddresses(env.cc)] : [],
+              subject: env?.subject || '(No Subject)',
+              body: truncateBody(preview),
+              bodyPreview: truncateBody(preview),
+              isHtml: false,
+              date: env?.date || new Date(),
               folder,
               isRead: message.flags?.has('\\Seen') || false,
               isStarred: message.flags?.has('\\Flagged') || false,
-              hasAttachment: (parsed.attachments?.length || 0) > 0,
-              attachments: parsed.attachments?.map((att: Attachment) => ({
-                filename: att.filename || 'unnamed',
-                contentType: att.contentType,
-                size: att.size,
-                contentId: att.cid
-                // content is intentionally omitted
-              }))
+              hasAttachment: attachments.length > 0,
+              attachments
             });
           }
         }
