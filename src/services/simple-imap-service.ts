@@ -307,14 +307,18 @@ export class SimpleIMAPService {
         const lock = await this.client.getMailboxLock(qualifiedFolder);
 
         try {
-          for await (const message of this.client.fetch(uid, {
+          // fetchOne, not a fetch generator we return early from: abandoning the
+          // generator before its FETCH response is drained desyncs the
+          // connection and wedges the next command.
+          const message = await this.client.fetchOne(uid, {
             envelope: true,
             bodyStructure: true,
             flags: true,
             uid: true,
             source: true
-          }, { uid: true })) {
-            if (!message.source) continue;
+          }, { uid: true });
+
+          if (message && message.source) {
             const parsed = await simpleParser(message.source);
 
             const fullBody = parsed.text || parsed.html || '';
@@ -358,14 +362,15 @@ export class SimpleIMAPService {
         const lock = await this.client.getMailboxLock(folder.path);
 
         try {
-          for await (const message of this.client.fetch(uid, {
+          const message = await this.client.fetchOne(uid, {
             envelope: true,
             bodyStructure: true,
             flags: true,
             uid: true,
             source: true
-          }, { uid: true })) {
-            if (!message.source) continue;
+          }, { uid: true });
+
+          if (message && message.source) {
             const parsed = await simpleParser(message.source);
 
             const fullBody = parsed.text || parsed.html || '';
