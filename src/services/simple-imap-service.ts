@@ -105,6 +105,12 @@ export class SimpleIMAPService {
         host,
         port,
         secure: false, // Don't use SSL/TLS wrapper
+        // Bound stalled commands: without these a slow/hung Bridge response
+        // (notably header SEARCH) never rejects, so the awaiting op holds its
+        // mailbox lock forever and wedges every later op. A timeout rejects the
+        // command, which releases the lock and lets the next call reconnect.
+        socketTimeout: 30000,
+        greetingTimeout: 10000,
         auth: username && password ? {
           user: username,
           pass: password
