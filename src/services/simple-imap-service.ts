@@ -244,29 +244,22 @@ export class SimpleIMAPService {
               isRead: message.flags?.has('\\Seen') || false,
               isStarred: message.flags?.has('\\Flagged') || false,
               hasAttachment: (parsed.attachments?.length || 0) > 0,
+              // Metadata only: caching full attachment `content` buffers for
+              // every listed message grows emailCache without bound.
               attachments: parsed.attachments?.map((att: Attachment) => ({
                 filename: att.filename || 'unnamed',
                 contentType: att.contentType,
                 size: att.size,
-                content: att.content,
                 contentId: att.cid
               }))
             };
 
             this.emailCache.set(cachedEmail.id, cachedEmail);
 
-            // Return truncated body for list view, without attachment content
+            // List view: truncated body, same metadata-only attachments.
             const listEmail: EmailMessage = {
               ...cachedEmail,
-              body: truncateBody(fullBody),
-              // Remove attachment content from list view to reduce payload size
-              attachments: cachedEmail.attachments?.map(att => ({
-                filename: att.filename,
-                contentType: att.contentType,
-                size: att.size,
-                contentId: att.contentId
-                // content is intentionally omitted
-              }))
+              body: truncateBody(fullBody)
             };
 
             messages.push(listEmail);
