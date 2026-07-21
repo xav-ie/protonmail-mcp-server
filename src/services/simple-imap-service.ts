@@ -375,7 +375,14 @@ export class SimpleIMAPService {
                 size: att.size,
                 content: att.content,
                 contentId: att.cid
-              }))
+              })),
+              messageId: parsed.messageId,
+              inReplyTo: parsed.inReplyTo,
+              references: Array.isArray(parsed.references)
+                ? parsed.references
+                : parsed.references
+                  ? [parsed.references]
+                  : undefined
             };
 
             this.emailCache.set(emailMessage.id, emailMessage);
@@ -427,7 +434,14 @@ export class SimpleIMAPService {
                 size: att.size,
                 content: att.content,
                 contentId: att.cid
-              }))
+              })),
+              messageId: parsed.messageId,
+              inReplyTo: parsed.inReplyTo,
+              references: Array.isArray(parsed.references)
+                ? parsed.references
+                : parsed.references
+                  ? [parsed.references]
+                  : undefined
             };
 
             this.emailCache.set(emailMessage.id, emailMessage);
